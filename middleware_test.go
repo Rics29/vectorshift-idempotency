@@ -184,6 +184,7 @@ func Test5xx_NotCached_RetryReexecutes(t *testing.T) {
 	if resp1.StatusCode != http.StatusInternalServerError {
 		t.Fatalf("first status %d", resp1.StatusCode)
 	}
+	time.Sleep(150 * time.Millisecond) // past NonReplayableRetention
 	resp2 := request(t, http.MethodPost, srv.URL, "{}", "retry-key")
 	if resp2.StatusCode != http.StatusCreated {
 		t.Fatalf("second status %d", resp2.StatusCode)

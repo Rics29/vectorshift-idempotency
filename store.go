@@ -15,10 +15,11 @@ var (
 )
 
 const (
-	defaultHeaderName = "Idempotency-Key"
-	defaultTTL        = 24 * time.Hour
-	defaultMaxEntries = 10_000
-	maxKeyLength      = 255
+	defaultHeaderName              = "Idempotency-Key"
+	defaultTTL                     = 24 * time.Hour
+	defaultMaxEntries              = 10_000
+	defaultNonReplayableRetention  = 100 * time.Millisecond
+	maxKeyLength                   = 255
 )
 
 // Config controls middleware and store behavior.
@@ -32,6 +33,10 @@ type Config struct {
 	// MaxEntries bounds in-memory storage. Oldest entries are evicted first.
 	// Defaults to 10_000.
 	MaxEntries int
+	// NonReplayableRetention keeps failed (5xx) responses briefly so concurrent
+	// retries get the same answer. After this window, a new request re-executes.
+	// Defaults to 100ms.
+	NonReplayableRetention time.Duration
 }
 
 func (c Config) withDefaults() Config {
@@ -43,6 +48,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.MaxEntries <= 0 {
 		c.MaxEntries = defaultMaxEntries
+	}
+	if c.NonReplayableRetention <= 0 {
+		c.NonReplayableRetention = defaultNonReplayableRetention
 	}
 	return c
 }
@@ -68,6 +76,7 @@ type entry struct {
 	response    cachedResponse
 	done        chan struct{}
 	expiresAt   time.Time
+	completedAt time.Time
 	lru         *list.Element
 }
 
@@ -108,7 +117,9 @@ func (s *Store) begin(key, fp string) (e *entry, leader bool, err error) {
 			if existing.replayable {
 				return existing, false, nil
 			}
-			// Transient failure was not cached for replay; allow re-execution.
+			if time.Since(existing.completedAt) < s.cfg.NonReplayableRetention {
+				return existing, false, nil
+			}
 			s.removeLocked(key)
 		}
 	}
@@ -142,15 +153,10 @@ func (s *Store) finish(e *entry, resp cachedResponse, replayable bool) {
 	e.status = statusCompleted
 	e.replayable = replayable
 	e.response = cloneResponse(resp)
+	e.completedAt = time.Now()
 	if replayable {
-		e.expiresAt = time.Now().Add(s.cfg.TTL)
+		e.expiresAt = e.completedAt.Add(s.cfg.TTL)
 		s.touchLocked(e)
-	} else {
-		delete(s.entries, e.key)
-		if e.lru != nil {
-			s.order.Remove(e.lru)
-			e.lru = nil
-		}
 	}
 	close(e.done)
 }
@@ -181,7 +187,14 @@ func (s *Store) removeLocked(key string) {
 func (s *Store) evictExpiredLocked() {
 	now := time.Now()
 	for key, e := range s.entries {
-		if e.status == statusCompleted && e.replayable && now.After(e.expiresAt) {
+		if e.status != statusCompleted {
+			continue
+		}
+		if e.replayable && now.After(e.expiresAt) {
+			s.removeLocked(key)
+			continue
+		}
+		if !e.replayable && now.Sub(e.completedAt) > s.cfg.NonReplayableRetention {
 			s.removeLocked(key)
 		}
 	}
@@ -193,7 +206,7 @@ func (s *Store) evictOverflowLocked() {
 		for e := s.order.Back(); e != nil; e = e.Prev() {
 			key := e.Value.(string)
 			entry := s.entries[key]
-			if entry.status == statusCompleted && entry.replayable {
+			if entry.status == statusCompleted && (entry.replayable || time.Since(entry.completedAt) > s.cfg.NonReplayableRetention) {
 				victim = key
 				break
 			}
